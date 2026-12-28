@@ -4,6 +4,11 @@ All notable changes to `turtles` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- **Deletions in `--in-diff`:** A deletion that no code replaces, only blank lines or `//` comments if anything, now selects the lines directly before and after it. Previously a diff that only deleted lines selected no mutation sites.
+
 ## [0.5.3] - 2026-12-24
 
 ### Added
