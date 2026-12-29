@@ -10,10 +10,35 @@ use turtles_model::{MAX_DIFF_BYTES, ReadBoundedError, WorkspaceRelPath, read_bou
 use crate::RewriteError;
 
 /// Parsed unified-diff change set keyed strictly by validated `WorkspaceRelPath`
-/// and 1-based new-file line numbers of added (`+`) lines.
+/// and 1-based new-file line numbers of added (`+`) lines, plus the lines adjacent to a
+/// deletion that no code replaces.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DiffScope {
     files: BTreeMap<WorkspaceRelPath, BTreeSet<u32>>,
+}
+
+/// Selects the new-file lines before and after a deletion that no code replaces, since neither
+/// the deleted lines nor a comment or blank line in their place can hold a mutation site.
+fn select_around_deletion(
+    files: &mut BTreeMap<WorkspaceRelPath, BTreeSet<u32>>,
+    target: Option<&WorkspaceRelPath>,
+    line_before: u32,
+    line_after: u32,
+) {
+    let Some(target) = target else {
+        return;
+    };
+    let lines = files.entry(target.clone()).or_default();
+    lines.extend(
+        [line_before, line_after]
+            .into_iter()
+            .filter(|line| *line > 0),
+    );
+}
+
+fn is_blank_or_line_comment(text: &str) -> bool {
+    let text = text.trim_start();
+    text.is_empty() || text.starts_with("//")
 }
 
 impl DiffScope {
@@ -110,7 +135,14 @@ impl DiffScope {
 
                 let mut old_seen = 0u32;
                 let mut new_seen = 0u32;
-                let mut new_line = hunk.new_start;
+                // A hunk with no new-file lines names the line before the deletion.
+                let mut new_line = if hunk.new_count == 0 {
+                    hunk.new_start.saturating_add(1)
+                } else {
+                    hunk.new_start
+                };
+                // The new-file line before a deletion that no code has replaced so far.
+                let mut line_before_deletion: Option<u32> = None;
 
                 while old_seen < hunk.old_count || new_seen < hunk.new_count {
                     let Some(&body_line) = lines.get(idx) else {
@@ -138,6 +170,14 @@ impl DiffScope {
 
                     match prefix {
                         b' ' => {
+                            if let Some(line_before) = line_before_deletion.take() {
+                                select_around_deletion(
+                                    &mut files,
+                                    current_target.as_ref(),
+                                    line_before,
+                                    new_line,
+                                );
+                            }
                             old_seen = old_seen.checked_add(1).ok_or_else(|| {
                                 RewriteError::InvalidDiff {
                                     detail: "hunk old line count overflow".to_owned(),
@@ -155,6 +195,7 @@ impl DiffScope {
                             })?;
                         }
                         b'-' => {
+                            line_before_deletion.get_or_insert(new_line.saturating_sub(1));
                             old_seen = old_seen.checked_add(1).ok_or_else(|| {
                                 RewriteError::InvalidDiff {
                                     detail: "hunk old line count overflow".to_owned(),
@@ -162,6 +203,9 @@ impl DiffScope {
                             })?;
                         }
                         b'+' => {
+                            if !is_blank_or_line_comment(&body_line[1..]) {
+                                line_before_deletion = None;
+                            }
                             let Some(target) = current_target.as_ref() else {
                                 return Err(RewriteError::InvalidDiff {
                                     detail: "added '+' line in diff targeting /dev/null".to_owned(),
@@ -197,6 +241,15 @@ impl DiffScope {
                             detail: "hunk body line counts exceed hunk header".to_owned(),
                         });
                     }
+                }
+
+                if let Some(line_before) = line_before_deletion {
+                    select_around_deletion(
+                        &mut files,
+                        current_target.as_ref(),
+                        line_before,
+                        new_line,
+                    );
                 }
 
                 just_finished_hunk = true;
@@ -254,7 +307,7 @@ impl DiffScope {
         self.files.get(file)
     }
 
-    /// Returns `true` when any added (`+`) line in `file` falls inside the inclusive 1-based
+    /// Returns `true` when any selected line in `file` falls inside the inclusive 1-based
     /// line range `start_line..=end_line`.
     pub fn matches_line_range(
         &self,
@@ -576,6 +629,30 @@ index 4444444..0000000
         assert!(scope.matches_line_range(&rel("src/math.rs"), 5, 5));
         assert!(!scope.matches_line_range(&rel("src/math.rs"), 4, 4));
         assert!(!scope.matches_line_range(&rel("src/math.rs"), 6, 6));
+    }
+
+    #[rstest]
+    #[case::between_context("@@ -4,3 +4,2 @@\n a\n-b\n c\n", &[4, 5])]
+    #[case::at_hunk_end("@@ -4,2 +4 @@\n a\n-b\n", &[4, 5])]
+    #[case::at_hunk_start("@@ -4,2 +4 @@\n-a\n b\n", &[3, 4])]
+    #[case::without_context("@@ -5 +4,0 @@\n-b\n", &[4, 5])]
+    #[case::at_file_start("@@ -1,2 +1 @@\n-a\n b\n", &[1])]
+    #[case::two_runs("@@ -4,5 +4,3 @@\n a\n-b\n c\n-d\n e\n", &[4, 5, 6])]
+    #[case::by_comment("@@ -4,3 +4,3 @@\n a\n-b\n+    // gone\n c\n", &[4, 5, 6])]
+    #[case::by_two_comments("@@ -4,3 +4,4 @@\n a\n-b\n+// one\n+// two\n c\n", &[4, 5, 6, 7])]
+    #[case::by_blank_line("@@ -4,3 +4,3 @@\n a\n-b\n+\n c\n", &[4, 5, 6])]
+    #[case::by_comment_at_hunk_end("@@ -4,2 +4,2 @@\n a\n-b\n+// gone\n", &[4, 5, 6])]
+    #[case::by_code("@@ -4,3 +4,3 @@\n a\n-b\n+B\n c\n", &[5])]
+    #[case::by_comment_and_code("@@ -4,3 +4,4 @@\n a\n-b\n+// why\n+B\n c\n", &[5, 6])]
+    #[case::comment_added_only("@@ -4,2 +4,3 @@\n a\n+// why\n c\n", &[5])]
+    fn deletion_without_replacement_code_selects_adjacent_lines(
+        #[case] hunk: &str,
+        #[case] expected: &[u32],
+    ) {
+        let scope =
+            DiffScope::parse_str(&format!("--- a/src/lib.rs\n+++ b/src/lib.rs\n{hunk}")).unwrap();
+        let lines = scope.changed_lines_for(&rel("src/lib.rs")).unwrap();
+        assert_eq!(lines.iter().copied().collect::<Vec<_>>(), expected);
     }
 
     #[test]
