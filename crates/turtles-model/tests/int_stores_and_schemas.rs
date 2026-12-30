@@ -12,10 +12,11 @@ use turtles_model::{
     MAX_ENCLOSING_ITEM_PATH_BYTES, MAX_EQUIVALENT_META_BYTES, MAX_EQUIVALENT_REASON_BYTES,
     MAX_EQUIVALENTS_BYTES, MAX_EXCLUDE_PATTERNS, MAX_FEATURE_NAME_BYTES, MAX_JSON_NESTING_DEPTH,
     MAX_NDJSON_LINE_BYTES, MAX_OPERATOR_FAMILIES, MAX_OPERATOR_FAMILY_NAME_BYTES,
-    MAX_PACKAGE_NAME_BYTES, MAX_PREVIEW_JSON_BYTES, MAX_SOURCE_SNIPPET_BYTES, MAX_TEST_PACKAGES,
-    MAX_WORKSPACE_MUTANT_SITES, MutantId, OUTCOME_SCHEMA_VERSION, OperatorFamily, OutcomeRecord,
-    PathContainmentError, PreviewCandidateMutant, PreviewExcludedSite, PreviewExclusionReason,
-    ProjectConfig, REPORT_SCHEMA_VERSION, ResolvedRunConfig, Rfc3339Utc, RunReport, RunScope,
+    MAX_OUTCOMES_JSONL_BYTES, MAX_PACKAGE_NAME_BYTES, MAX_PREVIEW_JSON_BYTES,
+    MAX_SOURCE_SNIPPET_BYTES, MAX_TEST_PACKAGES, MAX_WORKSPACE_MUTANT_SITES, MutantId,
+    OUTCOME_SCHEMA_VERSION, OperatorFamily, OutcomeRecord, PathContainmentError,
+    PreviewCandidateMutant, PreviewExcludedSite, PreviewExclusionReason, ProjectConfig,
+    REPORT_SCHEMA_VERSION, ResolvedRunConfig, Rfc3339Utc, RunReport, RunScope,
     SCORE_SERIES_SCHEMA_VERSION, SchemaError, ScoreSeriesBreak, ScoreSeriesBreakReason,
     ScoreSeriesSnapshot, ShardSpec, SiteFingerprintInput, SkipCategory, SkipsByCategory,
     TestFilterPattern, TimeoutMultiplier, TurtlesError, UserExclusionSummary, Verdict,
@@ -1037,8 +1038,10 @@ fn verdict_summary_cache_entry_outcome_and_equivalents_file_edge_paths() {
 
     // OutcomeRecord error branches
     assert!(matches!(
-        OutcomeRecord::from_json_line(&vec![b' '; MAX_NDJSON_LINE_BYTES + 1]),
-        Err(SchemaError::InputTooLarge { .. })
+        OutcomeRecord::from_json_line(&vec![b' '; MAX_OUTCOMES_JSONL_BYTES + 1]),
+        Err(SchemaError::InputTooLarge {
+            limit_bytes
+        }) if limit_bytes == MAX_OUTCOMES_JSONL_BYTES
     ));
     assert!(matches!(
         OutcomeRecord::from_json_line(b"{broken"),

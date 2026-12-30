@@ -23,7 +23,7 @@
    - `TURTLES_REACH_OUT` is ignored whenever `TURTLES_MUTANT_ID != 0`.
    - Runtime IPC errors flush a fixed non-echoing `turtles-runtime:` line to `stderr` and terminate via `std::process::exit(101)`, classified by the runner as an IPC failure (exit `1`), never a mutant kill.
 4. **Deserialization & Persistent Cache Boundary:**
-   - Pre-parse byte caps enforce `4 MiB` on `equivalents.toml`/`.rs`/exporter source files, `16 MiB` on reach files, `64 KiB` on NDJSON lines, `64 MiB` on cache shards and `report.json`, and `128 MiB` on streamed `outcomes.jsonl`, with a `128`-level JSON/AST nesting cap.
+   - Pre-parse byte caps enforce `4 MiB` on `equivalents.toml`/`.rs`/exporter source files, `16 MiB` on reach files, `64 KiB` on cache NDJSON lines, `64 MiB` on cache shards and `report.json`, and `128 MiB` on streamed `outcomes.jsonl`, with a `128`-level JSON/AST nesting cap.
    - BLAKE3 cache and equivalent keys are length-framed across all inputs; transient `timeout` and `declined` verdicts are never cached.
    - Cache compactions, ledgers, and reports persist atomically via `NamedTempFile::persist()` under confined `.lock` sidecars (raw `std::fs::rename` is forbidden).
 5. **Target Workspace & Child Process Isolation Boundary:**

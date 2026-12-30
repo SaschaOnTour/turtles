@@ -19,8 +19,8 @@ use crate::ids::{
 };
 use crate::limits::{
     MAX_CACHE_SHARD_BYTES, MAX_ENCLOSING_ITEM_PATH_BYTES, MAX_EXTRA_SIBLING_ASSETS,
-    MAX_NDJSON_LINE_BYTES, MAX_PREVIEW_JSON_BYTES, MAX_REPORT_JSON_BYTES, MAX_SOURCE_SNIPPET_BYTES,
-    MAX_TEST_TARGETS, read_bounded,
+    MAX_NDJSON_LINE_BYTES, MAX_OUTCOMES_JSONL_BYTES, MAX_PREVIEW_JSON_BYTES, MAX_REPORT_JSON_BYTES,
+    MAX_SOURCE_SNIPPET_BYTES, MAX_TEST_TARGETS, read_bounded,
 };
 use crate::path::WorkspaceRelPath;
 use crate::patterns::{
@@ -1421,9 +1421,9 @@ impl OutcomeRecord {
     }
 
     pub fn from_json_line(line: &[u8]) -> Result<Self, SchemaError> {
-        if line.len() > MAX_NDJSON_LINE_BYTES {
+        if line.len() > MAX_OUTCOMES_JSONL_BYTES {
             return Err(SchemaError::InputTooLarge {
-                limit_bytes: MAX_NDJSON_LINE_BYTES,
+                limit_bytes: MAX_OUTCOMES_JSONL_BYTES,
             });
         }
         if exceeds_json_depth_limit(line, MAX_JSON_NESTING_DEPTH) {

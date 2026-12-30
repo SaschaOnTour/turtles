@@ -8,13 +8,12 @@ use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 use tracing::info_span;
 use turtles_model::{
-    MAX_NDJSON_LINE_BYTES, MAX_OUTCOMES_JSONL_BYTES, OutcomeRecord, OutcomeSink,
-    PathContainmentError, SchemaError, TurtlesError, Verdict, WorkspaceRelPath,
-    create_confined_dir_all, validate_confined_dir_root, validate_no_symlink_components,
-    validate_parent_no_symlink_components,
+    MAX_OUTCOMES_JSONL_BYTES, OutcomeRecord, OutcomeSink, PathContainmentError, SchemaError,
+    TurtlesError, Verdict, WorkspaceRelPath, create_confined_dir_all, validate_confined_dir_root,
+    validate_no_symlink_components, validate_parent_no_symlink_components,
 };
 
-use crate::{ReportError, map_io_err, map_persist_err};
+use crate::{ReportError, map_io_err, map_persist_err, without_reaching_tests};
 
 const fn verdict_label(verdict: Verdict) -> &'static str {
     match verdict {
@@ -32,6 +31,9 @@ const fn verdict_label(verdict: Verdict) -> &'static str {
 /// `NamedTempFile` inside a no-follow validated parent directory, flushing each record as soon
 /// as it settles and persisting atomically on [`StreamingOutcomesWriter::finish`].
 ///
+/// The lines lack `reaching_tests`: [`crate::finalize_streamed_run_artifacts_atomic`] discards this
+/// file and writes the canonical one, which holds the lists if they fit.
+///
 /// Dropping a writer without calling `finish()` automatically removes the staged temporary file
 /// without modifying any pre-existing destination file.
 pub struct StreamingOutcomesWriter {
@@ -41,24 +43,17 @@ pub struct StreamingOutcomesWriter {
     temp: Option<NamedTempFile>,
     bytes_written: usize,
     records_written: u64,
-    max_line_bytes: usize,
     max_total_bytes: usize,
 }
 
 impl StreamingOutcomesWriter {
     pub fn open(workspace_root: &Path, rel_path: &WorkspaceRelPath) -> Result<Self, ReportError> {
-        Self::open_with_limits(
-            workspace_root,
-            rel_path,
-            MAX_NDJSON_LINE_BYTES,
-            MAX_OUTCOMES_JSONL_BYTES,
-        )
+        Self::open_with_limit(workspace_root, rel_path, MAX_OUTCOMES_JSONL_BYTES)
     }
 
-    pub(crate) fn open_with_limits(
+    pub(crate) fn open_with_limit(
         workspace_root: &Path,
         rel_path: &WorkspaceRelPath,
-        max_line_bytes: usize,
         max_total_bytes: usize,
     ) -> Result<Self, ReportError> {
         validate_confined_dir_root(workspace_root)?;
@@ -92,7 +87,6 @@ impl StreamingOutcomesWriter {
             temp: Some(temp),
             bytes_written: 0,
             records_written: 0,
-            max_line_bytes,
             max_total_bytes,
         })
     }
@@ -107,12 +101,7 @@ impl StreamingOutcomesWriter {
         )
         .entered();
 
-        let line = record.to_json_line()?;
-        if line.len() > self.max_line_bytes {
-            return Err(ReportError::InputTooLarge {
-                limit_bytes: self.max_line_bytes,
-            });
-        }
+        let line = without_reaching_tests(record).to_json_line()?;
         let next_total = self.bytes_written.saturating_add(line.len() + 1);
         if next_total > self.max_total_bytes {
             return Err(ReportError::InputTooLarge {
@@ -207,7 +196,10 @@ mod tests {
     };
 
     use super::{StreamingOutcomesWriter, map_report_err_to_turtles, verdict_label};
-    use crate::{ReportError, read_outcomes_jsonl};
+    use crate::{
+        ReportError, encode_outcomes_jsonl, encode_outcomes_jsonl_within, read_outcomes_jsonl,
+        write_outcomes_jsonl_atomic,
+    };
 
     fn rel(raw: &str) -> WorkspaceRelPath {
         WorkspaceRelPath::try_from(raw).unwrap()
@@ -245,6 +237,13 @@ mod tests {
         }
     }
 
+    fn without_lists(mut records: Vec<OutcomeRecord>) -> Vec<OutcomeRecord> {
+        for record in &mut records {
+            record.reaching_tests.clear();
+        }
+        records
+    }
+
     #[test]
     fn streaming_writer_flushes_all_seven_verdicts_and_persists_atomically() {
         let ws = tempfile::tempdir().unwrap();
@@ -273,7 +272,7 @@ mod tests {
         let final_path = writer.finish().unwrap();
         assert_eq!(final_path, ws.path().join("target/turtles/outcomes.jsonl"));
         let loaded = read_outcomes_jsonl(fs::File::open(&final_path).unwrap()).unwrap();
-        assert_eq!(loaded, all);
+        assert_eq!(loaded, without_lists(all.clone()));
 
         // Overwriting an existing regular file succeeds atomically.
         let mut overwrite = StreamingOutcomesWriter::open(ws.path(), &out_rel).unwrap();
@@ -281,6 +280,52 @@ mod tests {
         let overwritten = overwrite.finish().unwrap();
         let reloaded = read_outcomes_jsonl(fs::File::open(overwritten).unwrap()).unwrap();
         assert_eq!(reloaded.len(), 1);
+    }
+
+    #[test]
+    fn outcomes_keep_a_reaching_test_list_longer_than_64_kib() {
+        let ws = tempfile::tempdir().unwrap();
+        let out_rel = rel("target/turtles/outcomes.jsonl");
+        let mut record = make_record(Some(1), Verdict::Caught, None);
+        record.reaching_tests = (0..4_000)
+            .map(|n| CanonicalTestKey::try_from(format!("demo::tests::reaches_it_{n:04}")).unwrap())
+            .collect();
+
+        let mut writer = StreamingOutcomesWriter::open(ws.path(), &out_rel).unwrap();
+        writer.write_record(&record).unwrap();
+        writer.finish().unwrap();
+        write_outcomes_jsonl_atomic(ws.path(), &out_rel, std::slice::from_ref(&record)).unwrap();
+        let file = fs::File::open(ws.path().join(out_rel.as_str())).unwrap();
+        assert_eq!(read_outcomes_jsonl(file).unwrap(), vec![record]);
+    }
+
+    #[test]
+    fn outcomes_over_the_size_limit_keep_every_verdict_without_reaching_tests() {
+        let records = [
+            make_record(Some(1), Verdict::Caught, None),
+            make_record(Some(2), Verdict::Missed, None),
+        ];
+        let without_tests = without_lists(records.to_vec());
+        let full = encode_outcomes_jsonl(&records).unwrap();
+
+        // The final file of a run: all lists or none.
+        let fits = encode_outcomes_jsonl_within(&records, full.len()).unwrap();
+        assert_eq!(read_outcomes_jsonl(fits.as_slice()).unwrap(), records);
+        let over = encode_outcomes_jsonl(&without_tests).unwrap();
+        for limit in [full.len() - 1, 1] {
+            let encoded = encode_outcomes_jsonl_within(&records, limit).unwrap();
+            assert_eq!(encoded, over);
+        }
+
+        // The staged file of a run in progress needs no room for the lists.
+        let ws = tempfile::tempdir().unwrap();
+        let mut writer =
+            StreamingOutcomesWriter::open_with_limit(ws.path(), &rel("outcomes.jsonl"), over.len())
+                .unwrap();
+        for record in &records {
+            writer.write_record(record).unwrap();
+        }
+        assert_eq!(writer.bytes_written(), over.len());
     }
 
     #[test]
@@ -310,15 +355,9 @@ mod tests {
             ))
         ));
 
-        // Line-cap and total-cap enforcement.
-        let mut small_line =
-            StreamingOutcomesWriter::open_with_limits(ws.path(), &out_rel, 16, 4096).unwrap();
-        assert!(matches!(
-            small_line.write_record(&make_record(Some(1), Verdict::Caught, None)),
-            Err(ReportError::InputTooLarge { limit_bytes: 16 })
-        ));
+        // Total-cap enforcement.
         let mut small_total =
-            StreamingOutcomesWriter::open_with_limits(ws.path(), &out_rel, 4096, 32).unwrap();
+            StreamingOutcomesWriter::open_with_limit(ws.path(), &out_rel, 32).unwrap();
         assert!(matches!(
             small_total.write_record(&make_record(Some(1), Verdict::Caught, None)),
             Err(ReportError::InputTooLarge { limit_bytes: 32 })

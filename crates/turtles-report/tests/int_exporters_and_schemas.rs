@@ -652,7 +652,10 @@ fn streaming_sink_renderers_and_score_series_metadata_round_trip() {
     let persisted = writer.finish().unwrap();
     assert_eq!(
         read_outcomes_jsonl(fs::File::open(persisted).unwrap()).unwrap(),
-        vec![rec]
+        vec![OutcomeRecord {
+            reaching_tests: Vec::new(),
+            ..rec
+        }]
     );
 
     // Cache score-series snapshot + prior report.json metadata round-trip.
