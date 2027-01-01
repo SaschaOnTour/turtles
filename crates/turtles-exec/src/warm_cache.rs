@@ -520,6 +520,24 @@ pub struct WarmRunSnapshot {
 impl WarmRunSnapshot {
     /// Serializes this snapshot into compact UTF-8 JSON bytes terminated with `\n`.
     pub fn to_json_bytes(&self) -> Result<Vec<u8>, ExecError> {
+        let too_large = || {
+            ExecError::Model(TurtlesError::Schema(SchemaError::InputTooLarge {
+                limit_bytes: MAX_REACH_FILE_BYTES,
+            }))
+        };
+        // The lists alone can take gigabytes, so they are measured before they are copied.
+        let list_bytes: usize = self
+            .viable_mutants
+            .iter()
+            .map(|mutant| &mutant.reaching_tests)
+            .chain(self.unviable_outcomes.iter().map(|o| &o.reaching_tests))
+            .flatten()
+            .map(|test| test.as_str().len())
+            .sum();
+        if list_bytes > MAX_REACH_FILE_BYTES {
+            return Err(too_large());
+        }
+
         let mut map = JsonMap::new();
         map.insert(
             "schema_version".to_owned(),
@@ -713,11 +731,7 @@ impl WarmRunSnapshot {
         let mut bytes = serde_json::to_vec(&JsonValue::Object(map)).map_err(map_serde_err)?;
         bytes.push(b'\n');
         if bytes.len() > MAX_REACH_FILE_BYTES {
-            return Err(ExecError::Model(TurtlesError::Schema(
-                SchemaError::InputTooLarge {
-                    limit_bytes: MAX_REACH_FILE_BYTES,
-                },
-            )));
+            return Err(too_large());
         }
         Ok(bytes)
     }
@@ -944,9 +958,22 @@ pub fn persist_warm_snapshot(
     metrics: Option<&CacheMetrics>,
 ) -> Result<(), ExecError> {
     let store = VerdictCacheStore::open(workspace_root, cache_dir, metrics.cloned())?;
-    let payload = snapshot.to_json_bytes()?;
     let lock_rel = scope.lock_rel_path();
     let snap_rel = scope.snapshot_rel_path();
+    let payload = match snapshot.to_json_bytes() {
+        Err(ExecError::Model(TurtlesError::Schema(SchemaError::InputTooLarge { limit_bytes }))) => {
+            if let Some(m) = metrics {
+                m.record_atomic_persist_error("warm_index", "oversized_warm_index");
+            }
+            warn!(
+                path = %snap_rel,
+                artifact = "warm_index",
+                "warm-cache scope snapshot would exceed {limit_bytes} bytes and is not written; an unchanged next run builds again but reuses cached verdicts"
+            );
+            return Ok(());
+        }
+        encoded => encoded?,
+    };
     let snap_abs = snap_rel.to_confined_path(store.cache_root());
 
     let lock_file = open_warm_lock(&store, &lock_rel, metrics)?;
@@ -2414,6 +2441,26 @@ mod tests {
         );
         assert_eq!(
             collect_counter_sum(&reader, "cache.corrupt_line_discarded_total"),
+            1
+        );
+
+        // An oversized snapshot is left out with a metric and never ends the run.
+        fs::remove_file(&snap_path).unwrap();
+        let mut too_large = snapshot.clone();
+        too_large.viable_mutants[0].reaching_tests = (0..MAX_REACH_FILE_BYTES / 1_000)
+            .map(|n| CanonicalTestKey::try_from(format!("{n:01000}")).unwrap())
+            .collect();
+        let capture = WarmCaptureSubscriber::default();
+        tracing::subscriber::with_default(capture.clone(), || {
+            persist_warm_snapshot(&ws.root, &cache_dir, &scope, &too_large, Some(&metrics))
+        })
+        .unwrap();
+        assert!(!snap_path.exists());
+        let warnings = capture.0.warnings.lock().unwrap();
+        assert!(matches!(warnings.as_slice(), [one] if one.contains("is not written")));
+        drop(warnings);
+        assert_eq!(
+            collect_counter_sum(&reader, "storage.atomic_persist.error_total"),
             1
         );
 

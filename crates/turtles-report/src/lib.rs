@@ -5,14 +5,13 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use tempfile::NamedTempFile;
-use tracing::{info, info_span};
+use tracing::{info, info_span, warn};
 use turtles_model::{
     CacheEntry, ConfigError, DEFAULT_MAX_DIAGNOSTIC_BYTES, ExitCode, MAX_CACHE_SHARD_BYTES,
-    MAX_JSON_NESTING_DEPTH, MAX_NDJSON_LINE_BYTES, MAX_OUTCOMES_JSONL_BYTES, MAX_REPORT_JSON_BYTES,
-    OutcomeRecord, PathContainmentError, ReadBoundedError, RunReport, SchemaError,
-    WorkspaceRelPath, create_confined_dir_all, exceeds_json_depth_limit, read_bounded,
-    sanitize_diagnostic_fragment, validate_confined_dir_root,
-    validate_parent_no_symlink_components,
+    MAX_JSON_NESTING_DEPTH, MAX_OUTCOMES_JSONL_BYTES, MAX_REPORT_JSON_BYTES, OutcomeRecord,
+    PathContainmentError, ReadBoundedError, RunReport, SchemaError, WorkspaceRelPath,
+    create_confined_dir_all, exceeds_json_depth_limit, read_bounded, sanitize_diagnostic_fragment,
+    validate_confined_dir_root, validate_parent_no_symlink_components,
 };
 
 pub mod export;
@@ -159,11 +158,6 @@ pub fn read_outcomes_jsonl<R: Read>(reader: R) -> Result<Vec<OutcomeRecord>, Rep
         if line.is_empty() {
             continue;
         }
-        if line.len() > MAX_NDJSON_LINE_BYTES {
-            return Err(ReportError::InputTooLarge {
-                limit_bytes: MAX_NDJSON_LINE_BYTES,
-            });
-        }
         if exceeds_json_depth_limit(line, MAX_JSON_NESTING_DEPTH) {
             return Err(ReportError::DepthLimitExceeded {
                 artifact: "outcomes.jsonl",
@@ -227,6 +221,39 @@ pub(crate) fn encode_outcomes_jsonl(outcomes: &[OutcomeRecord]) -> Result<Vec<u8
     Ok(buf)
 }
 
+/// Leaves out the reaching tests of every record if the file would pass `max_bytes` with them:
+/// the verdicts are the result, and a test list of any length must not cost them.
+/// Records without lists are written at any size, since a declined run holds one for each site.
+fn encode_outcomes_jsonl_within(
+    outcomes: &[OutcomeRecord],
+    max_bytes: usize,
+) -> Result<Vec<u8>, ReportError> {
+    let list_bytes: usize = outcomes
+        .iter()
+        .flat_map(|record| &record.reaching_tests)
+        .map(|test| test.as_str().len())
+        .sum();
+    if list_bytes <= max_bytes {
+        let encoded = encode_outcomes_jsonl(outcomes)?;
+        if encoded.len() <= max_bytes || list_bytes == 0 {
+            return Ok(encoded);
+        }
+    }
+    warn!(
+        artifact = "outcomes.jsonl",
+        "outcomes.jsonl would exceed {max_bytes} bytes with its reaching tests and is written without them; run with --export-v2 to get them as coveredBy"
+    );
+    let without_lists: Vec<OutcomeRecord> = outcomes.iter().map(without_reaching_tests).collect();
+    encode_outcomes_jsonl(&without_lists)
+}
+
+pub(crate) fn without_reaching_tests(record: &OutcomeRecord) -> OutcomeRecord {
+    OutcomeRecord {
+        reaching_tests: Vec::new(),
+        ..record.clone()
+    }
+}
+
 pub fn write_report_json_atomic(
     workspace_root: &Path,
     rel_path: &WorkspaceRelPath,
@@ -242,7 +269,7 @@ pub fn write_outcomes_jsonl_atomic(
     rel_path: &WorkspaceRelPath,
     outcomes: &[OutcomeRecord],
 ) -> Result<(), ReportError> {
-    let bytes = encode_outcomes_jsonl(outcomes)?;
+    let bytes = encode_outcomes_jsonl_within(outcomes, MAX_OUTCOMES_JSONL_BYTES)?;
     write_bytes_atomic_confined(workspace_root, rel_path, &bytes)
 }
 
@@ -277,8 +304,8 @@ pub fn write_run_artifacts_atomic(
     Ok(())
 }
 
-/// Atomically finalizes an already-streamed [`StreamingOutcomesWriter`] into canonical
-/// deterministic `outcomes.jsonl` order alongside `report.json` under the canonical
+/// Discards an already-streamed [`StreamingOutcomesWriter`] and atomically writes `outcomes.jsonl`
+/// in canonical deterministic order alongside `report.json` under the canonical
 /// `report.write_summary` span and structured event.
 pub fn finalize_streamed_run_artifacts_atomic(
     workspace_root: &Path,
@@ -300,7 +327,8 @@ pub fn finalize_streamed_run_artifacts_atomic(
     let outcomes_rel =
         WorkspaceRelPath::try_from(format!("{}/outcomes.jsonl", output_dir.as_str()))?;
     let report_rel = WorkspaceRelPath::try_from(format!("{}/report.json", output_dir.as_str()))?;
-    stream_writer.finish()?;
+    // Discarded, not finished: its lines lack the lists and must never stand in for the final file.
+    drop(stream_writer);
     write_outcomes_jsonl_atomic(workspace_root, &outcomes_rel, outcomes)?;
     write_report_json_atomic(workspace_root, &report_rel, report)?;
 
@@ -322,12 +350,13 @@ mod tests {
     use tempfile::NamedTempFile;
 
     use super::{
-        ReportError, map_io_err, map_persist_err, read_cache_entry_json, read_outcomes_jsonl,
-        read_report_json, write_atomic_in_confined_dir, write_run_artifacts_atomic,
+        ReportError, StreamingOutcomesWriter, finalize_streamed_run_artifacts_atomic, map_io_err,
+        map_persist_err, read_cache_entry_json, read_outcomes_jsonl, read_report_json,
+        write_atomic_in_confined_dir, write_run_artifacts_atomic,
     };
     use turtles_model::{
         BaselineSummary, CacheEntry, CacheKey, ConstFallbackSummary, DEFAULT_SCORE_FORMULA,
-        ExcludedTargetsSummary, ExecutionMode, ExitCode, Fingerprint, MAX_NDJSON_LINE_BYTES,
+        ExcludedTargetsSummary, ExecutionMode, ExitCode, Fingerprint, MAX_OUTCOMES_JSONL_BYTES,
         MutantId, OutcomeRecord, PathContainmentError, ReadBoundedError, Rfc3339Utc, RunReport,
         RunScope, SchemaError, ScoreSeriesBreak, ScoreSeriesBreakReason, SkipCategory,
         SkipsByCategory, UserExclusionSummary, Verdict, VerdictSummary, WeakMutationSummary,
@@ -426,12 +455,11 @@ mod tests {
         let parsed = read_outcomes_jsonl(line.as_bytes()).unwrap();
         assert_eq!(parsed, vec![record]);
 
-        let huge_line = vec![b'a'; MAX_NDJSON_LINE_BYTES + 1];
         assert!(matches!(
-            read_outcomes_jsonl(huge_line.as_slice()),
+            read_outcomes_jsonl(io::repeat(b'a')),
             Err(ReportError::InputTooLarge {
                 limit_bytes
-            }) if limit_bytes == MAX_NDJSON_LINE_BYTES
+            }) if limit_bytes == MAX_OUTCOMES_JSONL_BYTES
         ));
 
         let deep = format!("{}{}", "[".repeat(140), "]".repeat(140));
@@ -460,6 +488,16 @@ mod tests {
         let ws = tempfile::tempdir().unwrap();
         let out_dir = WorkspaceRelPath::try_from("nested/out").unwrap();
         write_run_artifacts_atomic(ws.path(), &out_dir, &report, &parsed).unwrap();
+
+        // If the final `outcomes.jsonl` cannot be encoded, the files of the last run stay as they are.
+        let outcomes_rel = WorkspaceRelPath::try_from("nested/out/outcomes.jsonl").unwrap();
+        let staged = StreamingOutcomesWriter::open(ws.path(), &outcomes_rel).unwrap();
+        let invalid = OutcomeRecord {
+            line: 0,
+            ..parsed[0].clone()
+        };
+        finalize_streamed_run_artifacts_atomic(ws.path(), &out_dir, &report, &[invalid], staged)
+            .unwrap_err();
         assert_eq!(
             read_report_json(fs::File::open(ws.path().join("nested/out/report.json")).unwrap())
                 .unwrap(),

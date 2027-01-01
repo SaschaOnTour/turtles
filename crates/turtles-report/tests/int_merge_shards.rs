@@ -15,7 +15,7 @@ use turtles_model::PathContainmentError;
 use turtles_model::{
     BaselineSummary, CanonicalTestKey, DEFAULT_SCORE_FORMULA, ExcludeFilePattern,
     ExcludeRegexPattern, ExcludedTargetsSummary, ExecutionMode, ExitCode, Fingerprint,
-    FramedHasher, MAX_NDJSON_LINE_BYTES, MutantId, OUTCOME_SCHEMA_VERSION, OperatorFamily,
+    FramedHasher, MAX_OUTCOMES_JSONL_BYTES, MutantId, OUTCOME_SCHEMA_VERSION, OperatorFamily,
     OutcomeRecord, REPORT_SCHEMA_VERSION, Rfc3339Utc, RunReport, RunScope, SchemaError,
     ScoreSeriesBreak, ScoreSeriesBreakReason, ShardSpec, SkipCategory, SkipsByCategory,
     TestFilterPattern, UserExclusionSummary, Verdict, VerdictSummary, WorkspaceRelPath,
@@ -916,28 +916,27 @@ fn vector2_fail_closed_aborts_create_zero_output_and_record_metrics() {
         2
     );
 
-    // Oversized NDJSON line (> 64 KiB)
-    fs::create_dir_all(ws.path().join("big_line")).unwrap();
+    // Oversized outcomes.jsonl (> 128 MiB)
+    fs::create_dir_all(ws.path().join("big_file")).unwrap();
     fs::write(
-        ws.path().join("big_line/report.json"),
+        ws.path().join("big_file/report.json"),
         valid_s1.report.to_json_pretty().unwrap(),
     )
     .unwrap();
-    fs::write(
-        ws.path().join("big_line/outcomes.jsonl"),
-        vec![b'x'; MAX_NDJSON_LINE_BYTES + 1],
-    )
-    .unwrap();
+    fs::File::create(ws.path().join("big_file/outcomes.jsonl"))
+        .unwrap()
+        .set_len(MAX_OUTCOMES_JSONL_BYTES as u64 + 1)
+        .unwrap();
     assert!(matches!(
         prepare_merged_shards(
             ws.path(),
-            &[WorkspaceRelPath::try_from("big_line").unwrap()],
+            &[WorkspaceRelPath::try_from("big_file").unwrap()],
             &out_deep,
             &metrics
         ),
         Err(ReportError::InputTooLarge {
             limit_bytes
-        }) if limit_bytes == MAX_NDJSON_LINE_BYTES
+        }) if limit_bytes == MAX_OUTCOMES_JSONL_BYTES
     ));
 
     // Unix symlink traps on input shard, sibling outcomes.jsonl, and output parent dir
