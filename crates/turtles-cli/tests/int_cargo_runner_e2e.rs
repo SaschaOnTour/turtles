@@ -216,7 +216,9 @@ fn a_script_as_an_argument_is_checked_and_followed_in_every_package() {
             &ws.join(name).join("Cargo.toml"),
             &format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
         );
-        write_file(&ws.join(name).join("src/lib.rs"), LIB);
+        // Rust 1.89 names a `const fn` without its crate, so the names have to differ.
+        let lib = LIB.replace("twice", &format!("twice_{name}"));
+        write_file(&ws.join(name).join("src/lib.rs"), &lib);
         write_runner(&ws.join(name).join("limit.sh"), "exec \"$@\"");
     }
     write_runner(&ws.join("tools/limit.sh"), "exec \"$@\"");
